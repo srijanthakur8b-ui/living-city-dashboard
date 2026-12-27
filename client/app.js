@@ -290,6 +290,28 @@ function renderTrendArrow(current, previous, higherIsBetter = false) {
   return `<span class="trend-arrow ${cls}" title="${sign}${diff} since last poll">${arrow}</span>`;
 }
 
+/** Update an existing summary trend arrow span in place without replacing its node. */
+function updateTrendElement(node, current, previous, higherIsBetter = false) {
+  if (!node) return;
+  if (previous === undefined || previous === null) {
+    node.className = "trend-arrow";
+    node.textContent = "";
+    node.removeAttribute("title");
+    return;
+  }
+  const diff = current - previous;
+  if (diff === 0) {
+    node.className = "trend-arrow trend-neutral";
+    node.textContent = "—";
+    node.title = "Unchanged";
+    return;
+  }
+  const isGood = higherIsBetter ? diff > 0 : diff < 0;
+  node.className = `trend-arrow ${isGood ? "trend-good" : "trend-bad"}`;
+  node.textContent = diff > 0 ? "↑" : "↓";
+  node.title = `${diff > 0 ? "+" : ""}${diff} since last poll`;
+}
+
 /** Show a temporary toast message for server success or error responses. */
 function showToast(message, type = "success") {
   const toast = document.createElement("div");
@@ -549,11 +571,7 @@ function renderSummary() {
   const prev = state.prevSummary;
 
   el.sumHappiness.textContent = happiness;
-  el.sumHappinessTrend.outerHTML = renderTrendArrow(happiness, prev?.happiness, true).replace(
-    'class="trend-arrow',
-    'id="summary-happiness-trend" class="trend-arrow'
-  );
-  el.sumHappinessTrend = document.getElementById("summary-happiness-trend");
+  updateTrendElement(el.sumHappinessTrend, happiness, prev?.happiness, true);
   el.sumHappinessBar.style.width = `${happiness}%`;
   if (happiness >= 70) {
     el.sumHappinessBar.style.backgroundColor = "#22c55e";
@@ -569,11 +587,7 @@ function renderSummary() {
   // Average Traffic (lower is better)
   const trafficLvl = getLevel(avgTraffic);
   el.sumTraffic.textContent = avgTraffic;
-  el.sumTrafficTrend.outerHTML = renderTrendArrow(avgTraffic, prev?.avgTraffic, false).replace(
-    'class="trend-arrow',
-    'id="summary-traffic-trend" class="trend-arrow'
-  );
-  el.sumTrafficTrend = document.getElementById("summary-traffic-trend");
+  updateTrendElement(el.sumTrafficTrend, avgTraffic, prev?.avgTraffic, false);
   el.sumTrafficBadge.textContent = trafficLvl.label;
   el.sumTrafficBadge.className = `level-badge level-${trafficLvl.key}`;
   el.sumTrafficBar.style.width = `${avgTraffic}%`;
@@ -583,11 +597,7 @@ function renderSummary() {
   const powerLvl = getLevel(avgPower);
   const powerOffCount = state.city.districts.filter((d) => !d.powerOn).length;
   el.sumPower.textContent = avgPower;
-  el.sumPowerTrend.outerHTML = renderTrendArrow(avgPower, prev?.avgPower, true).replace(
-    'class="trend-arrow',
-    'id="summary-power-trend" class="trend-arrow'
-  );
-  el.sumPowerTrend = document.getElementById("summary-power-trend");
+  updateTrendElement(el.sumPowerTrend, avgPower, prev?.avgPower, true);
   el.sumPowerBadge.textContent = powerLvl.label;
   el.sumPowerBadge.className = `level-badge level-${powerLvl.key}`;
   el.sumPowerBar.style.width = `${avgPower}%`;
@@ -600,11 +610,7 @@ function renderSummary() {
   // Average Pollution (lower is better)
   const pollLvl = getLevel(avgPollution);
   el.sumPollution.textContent = avgPollution;
-  el.sumPollutionTrend.outerHTML = renderTrendArrow(avgPollution, prev?.avgPollution, false).replace(
-    'class="trend-arrow',
-    'id="summary-pollution-trend" class="trend-arrow'
-  );
-  el.sumPollutionTrend = document.getElementById("summary-pollution-trend");
+  updateTrendElement(el.sumPollutionTrend, avgPollution, prev?.avgPollution, false);
   el.sumPollutionBadge.textContent = pollLvl.label;
   el.sumPollutionBadge.className = `level-badge level-${pollLvl.key}`;
   el.sumPollutionBar.style.width = `${avgPollution}%`;
