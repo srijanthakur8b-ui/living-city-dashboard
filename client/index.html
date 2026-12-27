@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>The Living City — Urban Operations Dashboard</title>
-  <meta name="description" content="Monitor and manage a live simulated city: track traffic, power, pollution, happiness, active events, and district controls." />
+  <meta name="description" content="Monitor and manage a live simulated city: track traffic, power, pollution, happiness, active events, animated map, trend charts, and district controls." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='6' fill='%230f172a'/%3E%3Crect x='4' y='13' width='5' height='11' rx='1' fill='%2338bdf8' opacity='.75'/%3E%3Crect x='11' y='6' width='6' height='18' rx='1' fill='%2338bdf8'/%3E%3Crect x='19' y='10' width='5' height='14' rx='1' fill='%2338bdf8' opacity='.85'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -31,12 +31,31 @@
         </div>
       </div>
 
-      <div class="header-status">
-        <div id="connection-pill" class="status-pill status-connecting" role="status" aria-live="polite">
-          <span class="status-dot"></span>
-          <span id="connection-label">Connecting…</span>
+      <div class="header-right">
+        <div class="header-controls" role="group" aria-label="Dashboard controls">
+          <button id="sound-toggle-btn" class="header-btn" type="button" aria-pressed="false" title="Toggle alert sound (off by default)">
+            <span id="sound-icon" aria-hidden="true">🔇</span>
+            <span id="sound-label" class="header-btn-label">Sound Off</span>
+          </button>
+
+          <button id="theme-toggle-btn" class="header-btn" type="button" aria-pressed="false" title="Switch light / dark theme">
+            <span id="theme-icon" aria-hidden="true">🌙</span>
+            <span id="theme-label" class="header-btn-label">Dark Mode</span>
+          </button>
+
+          <button id="reset-city-btn" class="header-btn header-btn-danger" type="button" title="Reset the city simulation (POST /api/reset)">
+            <span aria-hidden="true">↺</span>
+            <span class="header-btn-label">Reset City</span>
+          </button>
         </div>
-        <span id="last-updated" class="last-updated mono">Last sync: —</span>
+
+        <div class="header-status">
+          <div id="connection-pill" class="status-pill status-connecting" role="status" aria-live="polite">
+            <span class="status-dot"></span>
+            <span id="connection-label">Connecting…</span>
+          </div>
+          <span id="last-updated" class="last-updated mono">Last sync: —</span>
+        </div>
       </div>
     </div>
   </header>
@@ -77,7 +96,10 @@
           <div class="summary-card summary-card-happiness">
             <div class="summary-label">City Happiness</div>
             <div class="summary-value-row">
-              <span id="summary-happiness" class="summary-value mono">—</span>
+              <div class="summary-value-group">
+                <span id="summary-happiness" class="summary-value mono">—</span>
+                <span id="summary-happiness-trend" class="trend-arrow" aria-hidden="true"></span>
+              </div>
               <span class="summary-unit">/ 100</span>
             </div>
             <div class="happiness-bar-track">
@@ -89,7 +111,10 @@
           <div class="summary-card">
             <div class="summary-label">Avg Traffic</div>
             <div class="summary-value-row">
-              <span id="summary-traffic" class="summary-value mono">—</span>
+              <div class="summary-value-group">
+                <span id="summary-traffic" class="summary-value mono">—</span>
+                <span id="summary-traffic-trend" class="trend-arrow" aria-hidden="true"></span>
+              </div>
               <span id="summary-traffic-badge" class="level-badge level-low">—</span>
             </div>
             <div class="metric-track">
@@ -101,7 +126,10 @@
           <div class="summary-card">
             <div class="summary-label">Avg Power</div>
             <div class="summary-value-row">
-              <span id="summary-power" class="summary-value mono">—</span>
+              <div class="summary-value-group">
+                <span id="summary-power" class="summary-value mono">—</span>
+                <span id="summary-power-trend" class="trend-arrow" aria-hidden="true"></span>
+              </div>
               <span id="summary-power-badge" class="level-badge level-low">—</span>
             </div>
             <div class="metric-track">
@@ -113,7 +141,10 @@
           <div class="summary-card">
             <div class="summary-label">Avg Pollution</div>
             <div class="summary-value-row">
-              <span id="summary-pollution" class="summary-value mono">—</span>
+              <div class="summary-value-group">
+                <span id="summary-pollution" class="summary-value mono">—</span>
+                <span id="summary-pollution-trend" class="trend-arrow" aria-hidden="true"></span>
+              </div>
               <span id="summary-pollution-badge" class="level-badge level-low">—</span>
             </div>
             <div class="metric-track">
@@ -159,7 +190,7 @@
               <!-- View toggle: Cards vs Map -->
               <div class="view-toggle" role="group" aria-label="District view mode">
                 <button id="view-cards-btn" class="toggle-btn active" type="button" title="Card grid view">Cards</button>
-                <button id="view-map-btn" class="toggle-btn" type="button" title="Interactive city map view">Map</button>
+                <button id="view-map-btn" class="toggle-btn" type="button" title="Animated city map view">Map</button>
               </div>
             </div>
           </div>
@@ -167,41 +198,62 @@
           <!-- District cards grid -->
           <div id="districts-grid" class="districts-grid"></div>
 
-          <!-- Interactive illustrated city map -->
-          <div id="city-map-panel" class="city-map-panel hidden" aria-label="Illustrated city map">
-            <svg id="city-map-svg" class="city-map-svg" viewBox="0 0 760 440" role="img" aria-label="Schematic map of the 4 city districts">
+          <!-- Interactive illustrated animated city map -->
+          <div id="city-map-panel" class="city-map-panel hidden" aria-label="Animated illustrated city map">
+            <svg id="city-map-svg" class="city-map-svg" viewBox="0 0 800 470" role="img" aria-label="Animated map of the 4 city districts with moving traffic, lit windows, and pollution smoke">
               <defs>
-                <pattern id="map-dots" width="20" height="20" patternUnits="userSpaceOnUse">
-                  <circle cx="1" cy="1" r="1" fill="#CBD5E1" opacity="0.55" />
+                <pattern id="map-dots" width="22" height="22" patternUnits="userSpaceOnUse">
+                  <circle cx="1.5" cy="1.5" r="1.1" class="map-pattern-dot" />
                 </pattern>
+                <linearGradient id="water-grad" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28" />
+                  <stop offset="100%" stop-color="#0284c7" stop-opacity="0.18" />
+                </linearGradient>
+                <filter id="glow-window" x="-40%" y="-40%" width="180%" height="180%">
+                  <feGaussianBlur stdDeviation="1.4" result="blur" />
+                  <feMerge>
+                    <feMergeNode in="blur" />
+                    <feMergeNode in="SourceGraphic" />
+                  </feMerge>
+                </filter>
               </defs>
-              <!-- Subtle ground plane -->
-              <rect width="760" height="440" rx="14" fill="#EFF3F8" />
-              <rect width="760" height="440" rx="14" fill="url(#map-dots)" />
+
+              <!-- Ground plane -->
+              <rect width="800" height="470" rx="16" class="map-ground" />
+              <rect width="800" height="470" rx="16" fill="url(#map-dots)" />
+
+              <!-- Scenic diagonal river running across the city -->
+              <path d="M 0 390 Q 210 340 400 235 T 800 85 L 800 112 Q 590 190 400 258 T 0 416 Z" fill="url(#water-grad)" />
+              <path d="M 10 403 Q 210 353 400 247 T 790 98" fill="none" stroke="#bae6fd" stroke-width="1.5" stroke-dasharray="14 22" class="river-shimmer" opacity="0.7" />
 
               <!-- Connecting roads / transit arteries -->
               <g class="map-roads">
-                <!-- Horizontal artery -->
-                <path d="M 190 122 L 570 122" stroke="#CBD5E1" stroke-width="18" stroke-linecap="round" />
-                <path d="M 190 122 L 570 122" stroke="#FFFFFF" stroke-width="2" stroke-dasharray="10 10" class="road-flow" />
-                <path d="M 190 318 L 570 318" stroke="#CBD5E1" stroke-width="18" stroke-linecap="round" />
-                <path d="M 190 318 L 570 318" stroke="#FFFFFF" stroke-width="2" stroke-dasharray="10 10" class="road-flow" />
-                <!-- Vertical arteries -->
-                <path d="M 190 122 L 190 318" stroke="#CBD5E1" stroke-width="18" stroke-linecap="round" />
-                <path d="M 190 122 L 190 318" stroke="#FFFFFF" stroke-width="2" stroke-dasharray="10 10" class="road-flow-v" />
-                <path d="M 570 122 L 570 318" stroke="#CBD5E1" stroke-width="18" stroke-linecap="round" />
-                <path d="M 570 122 L 570 318" stroke="#FFFFFF" stroke-width="2" stroke-dasharray="10 10" class="road-flow-v" />
-                <!-- Center roundabout -->
-                <circle cx="380" cy="220" r="24" fill="#E2E8F0" stroke="#FFFFFF" stroke-width="3" />
-                <circle cx="380" cy="220" r="10" fill="#16A34A" opacity="0.65" />
-                <path d="M 190 122 L 380 220 L 570 318" stroke="#CBD5E1" stroke-width="6" opacity="0.4" />
-                <path d="M 570 122 L 380 220 L 190 318" stroke="#CBD5E1" stroke-width="6" opacity="0.4" />
+                <!-- Road shadows/beds -->
+                <path d="M 190 128 L 610 128" class="road-bed" />
+                <path d="M 190 342 L 610 342" class="road-bed" />
+                <path d="M 190 128 L 190 342" class="road-bed" />
+                <path d="M 610 128 L 610 342" class="road-bed" />
+                <!-- Dashed centerlines -->
+                <path d="M 190 128 L 610 128" class="road-line road-flow" />
+                <path d="M 190 342 L 610 342" class="road-line road-flow" />
+                <path d="M 190 128 L 190 342" class="road-line road-flow-v" />
+                <path d="M 610 128 L 610 342" class="road-line road-flow-v" />
+                <!-- Central civic roundabout -->
+                <circle cx="400" cy="235" r="28" class="roundabout-outer" />
+                <circle cx="400" cy="235" r="14" fill="#16a34a" opacity="0.82" />
+                <circle cx="400" cy="235" r="5" fill="#bbf7d0" />
               </g>
 
-              <!-- District nodes injected by JS -->
+              <!-- Moving vehicles layer (speed & density controlled by live traffic) -->
+              <g id="map-traffic-layer" aria-hidden="true"></g>
+
+              <!-- District illustrated nodes injected by JS -->
               <g id="map-districts-layer"></g>
             </svg>
-            <p class="map-hint">Click any district on the map to open its control &amp; detail panel.</p>
+            <div class="map-footer">
+              <p class="map-hint">Click any district to inspect &amp; control it. Vehicle speed reflects live traffic, lit windows dim during outages, and factory smoke scales with pollution.</p>
+              <span id="map-traffic-caption" class="map-traffic-caption mono">Flow: —</span>
+            </div>
           </div>
         </section>
 
@@ -212,16 +264,36 @@
             <div class="panel-header">
               <div>
                 <h2 class="panel-title">City Trends</h2>
-                <p class="panel-subtitle">Live readings from <code>/api/city/history</code></p>
+                <p class="panel-subtitle">Hover chart to inspect · <code>/api/city/history</code></p>
               </div>
+              <label class="sr-only" for="history-limit-select">History window</label>
+              <select id="history-limit-select" class="limit-select" title="Number of history readings">
+                <option value="20">Last 20</option>
+                <option value="50" selected>Last 50</option>
+                <option value="100">Last 100</option>
+              </select>
+            </div>
+
+            <div class="chart-tabs-row">
               <div class="chart-tabs" role="group" aria-label="Chart metric selector">
                 <button class="chart-tab active" data-metric="happiness" type="button">Happiness</button>
                 <button class="chart-tab" data-metric="pollution" type="button">Pollution</button>
                 <button class="chart-tab" data-metric="traffic" type="button">Traffic</button>
+                <button class="chart-tab" data-metric="power" type="button">Power</button>
+                <button class="chart-tab" data-metric="compare" type="button">Compare</button>
               </div>
             </div>
+
+            <div id="chart-compare-legend" class="chart-compare-legend hidden" aria-hidden="true">
+              <span><i style="background:#0284c7"></i>Happiness</span>
+              <span><i style="background:#dc2626"></i>Pollution</span>
+              <span><i style="background:#d97706"></i>Traffic</span>
+              <span><i style="background:#16a34a"></i>Power</span>
+            </div>
+
             <div class="chart-wrap">
-              <svg id="trend-chart" class="trend-chart" viewBox="0 0 420 185" role="img" aria-label="Time series chart of city metrics"></svg>
+              <svg id="trend-chart" class="trend-chart" viewBox="0 0 420 195" role="img" aria-label="Time series chart of city metrics"></svg>
+              <div id="chart-tooltip" class="chart-tooltip hidden" role="tooltip"></div>
               <div id="chart-empty" class="chart-empty hidden">Waiting for history data…</div>
             </div>
           </section>
@@ -235,6 +307,14 @@
               </div>
               <span id="log-count" class="count-badge mono">0</span>
             </div>
+
+            <div class="log-filter-row" role="group" aria-label="Filter event log by type">
+              <button class="log-chip active" data-log-filter="ALL" type="button">All</button>
+              <button class="log-chip" data-log-filter="EVENT" type="button">Events</button>
+              <button class="log-chip" data-log-filter="ACTION" type="button">Actions</button>
+              <button class="log-chip" data-log-filter="RESOLVED" type="button">Resolved</button>
+            </div>
+
             <ul id="event-log-list" class="event-log-list">
               <li class="log-empty">No events recorded yet. Actions and city incidents will appear here.</li>
             </ul>
@@ -260,6 +340,20 @@
     </div>
     <div id="drawer-body" class="drawer-body"></div>
   </aside>
+
+  <!-- Reset City confirmation modal -->
+  <div id="reset-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="reset-modal-title">
+    <div class="modal">
+      <h2 id="reset-modal-title" class="modal-title">Reset the city simulation?</h2>
+      <p class="modal-body">
+        This will restore all 4 districts to their starting values, clear active events, and reset the history chart and event log.
+      </p>
+      <div class="modal-actions">
+        <button id="reset-cancel-btn" class="btn" type="button">Cancel</button>
+        <button id="reset-confirm-btn" class="btn btn-danger" type="button">Yes, Reset City</button>
+      </div>
+    </div>
+  </div>
 
   <script src="app.js"></script>
 </body>

@@ -12,37 +12,49 @@ const DISTRICT_META = {
     tagline: "Housing & neighborhoods",
     description:
       "Home to the city's residents. Keeping traffic and pollution low here has a big impact on daily quality of life.",
-    mapPos: { x: 60, y: 42 },
+    mapPos: { x: 46, y: 34 },
   },
   commercial: {
     icon: "🏢",
     tagline: "Shops & business hub",
     description:
       "The economic center of the city. High commuter volume makes it prone to traffic jams during peak hours.",
-    mapPos: { x: 440, y: 42 },
+    mapPos: { x: 464, y: 34 },
   },
   industrial: {
     icon: "🏭",
     tagline: "Manufacturing & energy",
     description:
       "Heavy industry driving high power draw and air pollution. Planting trees helps offset emissions while power is on.",
-    mapPos: { x: 60, y: 238 },
+    mapPos: { x: 46, y: 256 },
   },
   green: {
     icon: "🌳",
     tagline: "Parks & nature reserve",
     description:
       "Clean open space with minimal traffic and emissions. Acts as a buffer that helps keep city averages healthy.",
-    mapPos: { x: 440, y: 238 },
+    mapPos: { x: 464, y: 256 },
   },
+};
+
+const CHART_SERIES = {
+  happiness: { field: "happiness", color: "#0284c7", fill: "rgba(2,132,199,0.14)", label: "Happiness" },
+  pollution: { field: "avgPollution", color: "#dc2626", fill: "rgba(220,38,38,0.14)", label: "Pollution" },
+  traffic: { field: "avgTraffic", color: "#d97706", fill: "rgba(217,119,6,0.14)", label: "Traffic" },
+  power: { field: "avgPower", color: "#16a34a", fill: "rgba(22,163,74,0.14)", label: "Power" },
 };
 
 // Application state
 const state = {
   city: null, // Last known /api/city payload
+  prevSummary: null, // Previous poll summary for ↑/↓ trend arrows
+  prevDistricts: {}, // { [id]: { traffic, power, pollution } }
   history: [], // Last known /api/city/history array
+  historyLimit: 50, // 20 | 50 | 100
   events: [], // Newest-first event log array
+  logFilter: "ALL", // "ALL" | "EVENT" | "ACTION" | "RESOLVED"
   lastEventTs: null, // Used for ?since=<timestamp> polling
+  knownActiveEventIds: new Set(), // Tracks already-seen events for sound alerts
   hasLoaded: false,
   connected: false,
   pendingActions: {}, // { [districtId]: true } while POST is in flight
@@ -50,11 +62,34 @@ const state = {
   filter: "all", // "all" | "events" | "poweroff"
   sort: "default", // "default" | "traffic-desc" | "pollution-desc" | "power-desc" | "name-asc"
   view: "cards", // "cards" | "map"
-  chartMetric: "happiness", // "happiness" | "pollution" | "traffic"
+  chartMetric: "happiness", // "happiness" | "pollution" | "traffic" | "power" | "compare"
+  chartHoverIndex: null,
   selectedDistrictId: null, // Currently open drawer district id
+  theme: loadSetting("living-city-theme", "light"),
+  soundEnabled: loadSetting("living-city-sound", "false") === "true",
   pollTimer: null,
   pollInFlight: false,
+  audioCtx: null,
 };
+
+// Moving vehicles state for the animated SVG map loop
+const mapVehicles = [
+  // Top horizontal road (y=128)
+  { id: "v0", axis: "x", y: 123, dir: 1, pos: 0.1, isBus: true, color: "#0284c7", minTraffic: 0 },
+  { id: "v1", axis: "x", y: 133, dir: -1, pos: 0.72, isBus: false, color: "#f97316", minTraffic: 0 },
+  { id: "v2", axis: "x", y: 123, dir: 1, pos: 0.56, isBus: false, color: "#e11d48", minTraffic: 38 },
+  // Bottom horizontal road (y=342)
+  { id: "v3", axis: "x", y: 337, dir: 1, pos: 0.3, isBus: false, color: "#14b8a6", minTraffic: 0 },
+  { id: "v4", axis: "x", y: 347, dir: -1, pos: 0.85, isBus: true, color: "#eab308", minTraffic: 25 },
+  { id: "v5", axis: "x", y: 337, dir: 1, pos: 0.82, isBus: false, color: "#64748b", minTraffic: 58 },
+  // Left vertical road (x=190)
+  { id: "v6", axis: "y", x: 185, dir: 1, pos: 0.25, isBus: false, color: "#ef4444", minTraffic: 0 },
+  { id: "v7", axis: "y", x: 195, dir: -1, pos: 0.65, isBus: true, color: "#0ea5e9", minTraffic: 45 },
+  // Right vertical road (x=610)
+  { id: "v8", axis: "y", x: 605, dir: 1, pos: 0.5, isBus: false, color: "#f59e0b", minTraffic: 0 },
+  { id: "v9", axis: "y", x: 615, dir: -1, pos: 0.15, isBus: false, color: "#22c55e", minTraffic: 55 },
+];
+let lastFrameTs = performance.now();
 
 // DOM references
 const el = {
@@ -68,18 +103,31 @@ const el = {
   alertStrip: document.getElementById("alert-strip"),
   toastContainer: document.getElementById("toast-container"),
 
+  // Header controls
+  soundToggleBtn: document.getElementById("sound-toggle-btn"),
+  soundIcon: document.getElementById("sound-icon"),
+  soundLabel: document.getElementById("sound-label"),
+  themeToggleBtn: document.getElementById("theme-toggle-btn"),
+  themeIcon: document.getElementById("theme-icon"),
+  themeLabel: document.getElementById("theme-label"),
+  resetCityBtn: document.getElementById("reset-city-btn"),
+
   // Summary
   sumHappiness: document.getElementById("summary-happiness"),
+  sumHappinessTrend: document.getElementById("summary-happiness-trend"),
   sumHappinessBar: document.getElementById("summary-happiness-bar"),
   sumHappinessNote: document.getElementById("summary-happiness-note"),
   sumTraffic: document.getElementById("summary-traffic"),
+  sumTrafficTrend: document.getElementById("summary-traffic-trend"),
   sumTrafficBadge: document.getElementById("summary-traffic-badge"),
   sumTrafficBar: document.getElementById("summary-traffic-bar"),
   sumPower: document.getElementById("summary-power"),
+  sumPowerTrend: document.getElementById("summary-power-trend"),
   sumPowerBadge: document.getElementById("summary-power-badge"),
   sumPowerBar: document.getElementById("summary-power-bar"),
   sumPowerNote: document.getElementById("summary-power-note"),
   sumPollution: document.getElementById("summary-pollution"),
+  sumPollutionTrend: document.getElementById("summary-pollution-trend"),
   sumPollutionBadge: document.getElementById("summary-pollution-badge"),
   sumPollutionBar: document.getElementById("summary-pollution-bar"),
 
@@ -87,13 +135,18 @@ const el = {
   districtsGrid: document.getElementById("districts-grid"),
   cityMapPanel: document.getElementById("city-map-panel"),
   mapDistrictsLayer: document.getElementById("map-districts-layer"),
+  mapTrafficLayer: document.getElementById("map-traffic-layer"),
+  mapTrafficCaption: document.getElementById("map-traffic-caption"),
   sortSelect: document.getElementById("sort-select"),
   viewCardsBtn: document.getElementById("view-cards-btn"),
   viewMapBtn: document.getElementById("view-map-btn"),
 
   // Chart & Event Log
   trendChart: document.getElementById("trend-chart"),
+  chartTooltip: document.getElementById("chart-tooltip"),
   chartEmpty: document.getElementById("chart-empty"),
+  chartCompareLegend: document.getElementById("chart-compare-legend"),
+  historyLimitSelect: document.getElementById("history-limit-select"),
   eventLogList: document.getElementById("event-log-list"),
   logCount: document.getElementById("log-count"),
 
@@ -104,11 +157,80 @@ const el = {
   drawerSubtitle: document.getElementById("drawer-subtitle"),
   drawerBody: document.getElementById("drawer-body"),
   drawerCloseBtn: document.getElementById("drawer-close-btn"),
+
+  // Reset modal
+  resetModalBackdrop: document.getElementById("reset-modal-backdrop"),
+  resetCancelBtn: document.getElementById("reset-cancel-btn"),
+  resetConfirmBtn: document.getElementById("reset-confirm-btn"),
 };
 
 // ============================================================================
-// Helpers
+// Helpers & Settings
 // ============================================================================
+
+function loadSetting(key, fallback) {
+  try {
+    return localStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveSetting(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage errors (private mode, etc.)
+  }
+}
+
+function applyTheme(theme) {
+  state.theme = theme === "dark" ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", state.theme);
+  const isDark = state.theme === "dark";
+  el.themeToggleBtn.setAttribute("aria-pressed", String(isDark));
+  el.themeIcon.textContent = isDark ? "☀️" : "🌙";
+  el.themeLabel.textContent = isDark ? "Light Mode" : "Dark Mode";
+  saveSetting("living-city-theme", state.theme);
+  if (state.city) renderMap();
+}
+
+function applySoundUI() {
+  el.soundToggleBtn.setAttribute("aria-pressed", String(state.soundEnabled));
+  el.soundIcon.textContent = state.soundEnabled ? "🔔" : "🔇";
+  el.soundLabel.textContent = state.soundEnabled ? "Sound On" : "Sound Off";
+  saveSetting("living-city-sound", String(state.soundEnabled));
+}
+
+/** Play a subtle alert chime via Web Audio API when a new incident occurs. */
+function playAlertChime(isOutage = false) {
+  if (!state.soundEnabled) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!state.audioCtx) state.audioCtx = new AudioCtx();
+    const ctx = state.audioCtx;
+    if (ctx.state === "suspended") ctx.resume();
+
+    const now = ctx.currentTime;
+    const freqs = isOutage ? [520, 390] : [660, 780];
+    freqs.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now + idx * 0.14);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.14);
+      gain.gain.exponentialRampToValueAtTime(0.09, now + idx * 0.14 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.24);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.14);
+      osc.stop(now + idx * 0.14 + 0.25);
+    });
+  } catch {
+    // Audio playback silently ignored if blocked
+  }
+}
 
 /** Map a 0–100 value to the required color level. */
 function getLevel(value) {
@@ -156,6 +278,18 @@ function formatEventType(type) {
   return type;
 }
 
+/** Compute HTML for a semantic ↑ / ↓ trend indicator. */
+function renderTrendArrow(current, previous, higherIsBetter = false) {
+  if (previous === undefined || previous === null) return "";
+  const diff = current - previous;
+  if (diff === 0) return `<span class="trend-arrow trend-neutral" title="Unchanged">—</span>`;
+  const arrow = diff > 0 ? "↑" : "↓";
+  const isGood = higherIsBetter ? diff > 0 : diff < 0;
+  const cls = isGood ? "trend-good" : "trend-bad";
+  const sign = diff > 0 ? "+" : "";
+  return `<span class="trend-arrow ${cls}" title="${sign}${diff} since last poll">${arrow}</span>`;
+}
+
 /** Show a temporary toast message for server success or error responses. */
 function showToast(message, type = "success") {
   const toast = document.createElement("div");
@@ -191,8 +325,8 @@ function setConnectionState(isOnline) {
 // API Calls
 // ============================================================================
 
-async function fetchJson(url) {
-  const res = await fetch(url);
+async function fetchJson(url, options) {
+  const res = await fetch(url, options);
   let data = null;
   try {
     data = await res.json();
@@ -211,8 +345,34 @@ async function pollServer() {
   state.pollInFlight = true;
 
   try {
-    // 1. Always fetch /api/city
     const cityData = await fetchJson(`${API}/api/city`);
+
+    // Save previous values for ↑/↓ trend arrows
+    if (state.city) {
+      state.prevSummary = { ...state.city.summary };
+      const map = {};
+      state.city.districts.forEach((d) => {
+        map[d.id] = { traffic: d.traffic, power: d.power, pollution: d.pollution };
+      });
+      state.prevDistricts = map;
+    }
+
+    // Detect brand new active incidents for optional sound chime
+    const currentActiveIds = new Set();
+    let newIncidentOutage = null;
+    cityData.districts.forEach((d) => {
+      if (d.activeEvent) {
+        currentActiveIds.add(d.activeEvent.id);
+        if (state.hasLoaded && !state.knownActiveEventIds.has(d.activeEvent.id)) {
+          newIncidentOutage = d.activeEvent.type === "POWER_OUTAGE";
+        }
+      }
+    });
+    state.knownActiveEventIds = currentActiveIds;
+    if (newIncidentOutage !== null) {
+      playAlertChime(newIncidentOutage);
+    }
+
     state.city = cityData;
     state.hasLoaded = true;
     setConnectionState(true);
@@ -221,14 +381,14 @@ async function pollServer() {
     el.loadingScreen.classList.add("hidden");
     el.dashboard.classList.remove("hidden");
 
-    // 2. Fetch history & events in parallel (non-fatal if chaos mode fails one)
+    // Fetch history & new events in parallel (non-fatal if chaos mode fails one)
     const eventsUrl =
       state.lastEventTs !== null
         ? `${API}/api/events?since=${encodeURIComponent(state.lastEventTs)}`
         : `${API}/api/events`;
 
     const [historyResult, eventsResult] = await Promise.allSettled([
-      fetchJson(`${API}/api/city/history?limit=30`),
+      fetchJson(`${API}/api/city/history?limit=${state.historyLimit}`),
       fetchJson(eventsUrl),
     ]);
 
@@ -239,22 +399,19 @@ async function pollServer() {
     if (eventsResult.status === "fulfilled" && Array.isArray(eventsResult.value)) {
       const incoming = eventsResult.value;
       if (incoming.length > 0) {
-        // Track highest timestamp so future polls only fetch new entries
         const maxTs = Math.max(...incoming.map((ev) => ev.timestamp));
         state.lastEventTs = state.lastEventTs === null ? maxTs : Math.max(state.lastEventTs, maxTs);
 
-        // Deduplicate by id and keep newest first
         const existingIds = new Set(state.events.map((ev) => ev.id));
         const fresh = incoming.filter((ev) => !existingIds.has(ev.id));
-        state.events = [...fresh.reverse(), ...state.events].slice(0, 80);
+        state.events = [...fresh.reverse(), ...state.events].slice(0, 120);
       } else if (state.lastEventTs === null) {
         state.lastEventTs = 0;
       }
     }
 
     renderAll();
-  } catch (err) {
-    // Keep last known data on screen, show Connection lost banner, retry automatically
+  } catch {
     setConnectionState(false);
     if (!state.hasLoaded) {
       el.loadingScreen.querySelector(".loading-title").textContent =
@@ -296,7 +453,6 @@ async function performAction(districtId, action) {
       if (card) card.classList.remove("flash-success");
     }, 950);
 
-    // Refresh immediately so the UI feels instant
     await pollServer();
   } catch {
     setConnectionState(false);
@@ -305,6 +461,30 @@ async function performAction(districtId, action) {
     delete state.pendingActions[districtId];
     renderDistricts();
     renderDrawer();
+  }
+}
+
+/** Call POST /api/reset to restart the simulation cleanly. */
+async function resetCitySimulation() {
+  el.resetConfirmBtn.disabled = true;
+  el.resetConfirmBtn.textContent = "Resetting…";
+  try {
+    const data = await fetchJson(`${API}/api/reset`, { method: "POST" });
+    state.prevSummary = null;
+    state.prevDistricts = {};
+    state.history = [];
+    state.events = [];
+    state.lastEventTs = null;
+    state.knownActiveEventIds.clear();
+    state.chartHoverIndex = null;
+    closeResetModal();
+    showToast(data.message || "Simulation reset", "success");
+    await pollServer();
+  } catch (err) {
+    showToast(err.message || "Could not reset simulation", "error");
+  } finally {
+    el.resetConfirmBtn.disabled = false;
+    el.resetConfirmBtn.textContent = "Yes, Reset City";
   }
 }
 
@@ -363,12 +543,17 @@ function renderAlerts() {
     .join("");
 }
 
-/** City summary KPI cards. */
+/** City summary KPI cards with ↑ / ↓ trend arrows. */
 function renderSummary() {
   const { avgTraffic, avgPower, avgPollution, happiness } = state.city.summary;
+  const prev = state.prevSummary;
 
-  // Happiness (higher is better, so color scale is inverted for the bar)
   el.sumHappiness.textContent = happiness;
+  el.sumHappinessTrend.outerHTML = renderTrendArrow(happiness, prev?.happiness, true).replace(
+    'class="trend-arrow',
+    'id="summary-happiness-trend" class="trend-arrow'
+  );
+  el.sumHappinessTrend = document.getElementById("summary-happiness-trend");
   el.sumHappinessBar.style.width = `${happiness}%`;
   if (happiness >= 70) {
     el.sumHappinessBar.style.backgroundColor = "#22c55e";
@@ -381,18 +566,28 @@ function renderSummary() {
     el.sumHappinessNote.textContent = "Critical — resolve active incidents";
   }
 
-  // Average Traffic
+  // Average Traffic (lower is better)
   const trafficLvl = getLevel(avgTraffic);
   el.sumTraffic.textContent = avgTraffic;
+  el.sumTrafficTrend.outerHTML = renderTrendArrow(avgTraffic, prev?.avgTraffic, false).replace(
+    'class="trend-arrow',
+    'id="summary-traffic-trend" class="trend-arrow'
+  );
+  el.sumTrafficTrend = document.getElementById("summary-traffic-trend");
   el.sumTrafficBadge.textContent = trafficLvl.label;
   el.sumTrafficBadge.className = `level-badge level-${trafficLvl.key}`;
   el.sumTrafficBar.style.width = `${avgTraffic}%`;
   el.sumTrafficBar.style.backgroundColor = trafficLvl.color;
 
-  // Average Power
+  // Average Power (higher is better)
   const powerLvl = getLevel(avgPower);
   const powerOffCount = state.city.districts.filter((d) => !d.powerOn).length;
   el.sumPower.textContent = avgPower;
+  el.sumPowerTrend.outerHTML = renderTrendArrow(avgPower, prev?.avgPower, true).replace(
+    'class="trend-arrow',
+    'id="summary-power-trend" class="trend-arrow'
+  );
+  el.sumPowerTrend = document.getElementById("summary-power-trend");
   el.sumPowerBadge.textContent = powerLvl.label;
   el.sumPowerBadge.className = `level-badge level-${powerLvl.key}`;
   el.sumPowerBar.style.width = `${avgPower}%`;
@@ -402,9 +597,14 @@ function renderSummary() {
       ? `${powerOffCount} district${powerOffCount > 1 ? "s" : ""} currently powered off`
       : "All 4 districts powered on";
 
-  // Average Pollution
+  // Average Pollution (lower is better)
   const pollLvl = getLevel(avgPollution);
   el.sumPollution.textContent = avgPollution;
+  el.sumPollutionTrend.outerHTML = renderTrendArrow(avgPollution, prev?.avgPollution, false).replace(
+    'class="trend-arrow',
+    'id="summary-pollution-trend" class="trend-arrow'
+  );
+  el.sumPollutionTrend = document.getElementById("summary-pollution-trend");
   el.sumPollutionBadge.textContent = pollLvl.label;
   el.sumPollutionBadge.className = `level-badge level-${pollLvl.key}`;
   el.sumPollutionBar.style.width = `${avgPollution}%`;
@@ -441,13 +641,14 @@ function getVisibleDistricts() {
   return list;
 }
 
-function renderMetricRow(label, value) {
+function renderMetricRow(label, value, prevValue, higherIsBetter = false) {
   const lvl = getLevel(value);
   return `
     <div class="metric-row">
       <div class="metric-header">
         <span class="metric-name">${label}</span>
         <span class="metric-val-group">
+          ${renderTrendArrow(value, prevValue, higherIsBetter)}
           <span class="metric-val mono">${value}</span>
           <span class="level-badge level-${lvl.key}">${lvl.label}</span>
         </span>
@@ -476,8 +677,10 @@ function renderDistricts() {
   el.districtsGrid.innerHTML = visible
     .map((d) => {
       const meta = DISTRICT_META[d.id] || { icon: "🏙️", tagline: "City district" };
+      const prev = state.prevDistricts[d.id] || {};
       const busy = Boolean(state.pendingActions[d.id]);
       const flashed = state.highlightedDistricts.has(d.id);
+      const isJam = d.activeEvent?.type === "TRAFFIC_JAM";
       const isOutage = d.activeEvent?.type === "POWER_OUTAGE";
       const classes = [
         "district-card",
@@ -515,25 +718,26 @@ function renderDistricts() {
           ${eventBanner}
 
           <div class="metrics-list" data-open-drawer="${escapeHtml(d.id)}">
-            ${renderMetricRow("Traffic", d.traffic)}
-            ${renderMetricRow("Power", d.power)}
-            ${renderMetricRow("Pollution", d.pollution)}
+            ${renderMetricRow("Traffic", d.traffic, prev.traffic, false)}
+            ${renderMetricRow("Power", d.power, prev.power, true)}
+            ${renderMetricRow("Pollution", d.pollution, prev.pollution, false)}
           </div>
 
           <div class="card-inspect-hint">
-            <span>${d.powerOn ? "All systems online" : "Dark mode — grid offline"}</span>
+            <span>${d.powerOn ? "All systems online" : "Grid offline — darkened mode"}</span>
             <button type="button" class="inspect-link" data-open-drawer="${escapeHtml(d.id)}">Details →</button>
           </div>
 
           <div class="card-actions">
             <button
               type="button"
-              class="btn btn-action ${busy ? "is-busy" : ""}"
+              class="btn btn-action ${isJam ? "btn-recommended" : ""} ${busy ? "is-busy" : ""}"
               data-district-id="${escapeHtml(d.id)}"
               data-action="add_bus"
               ${busy ? "disabled" : ""}
               title="Reduce traffic by 20 and clear traffic jams"
             >
+              ${isJam ? '<span class="fix-tag">Fix</span>' : ""}
               <span class="btn-emoji" aria-hidden="true">🚌</span>
               <span>${busy ? "Working…" : "Add Bus"}</span>
             </button>
@@ -552,12 +756,13 @@ function renderDistricts() {
 
             <button
               type="button"
-              class="btn btn-action btn-power-toggle ${busy ? "is-busy" : ""}"
+              class="btn btn-action btn-power-toggle ${isOutage ? "btn-recommended-outage" : ""} ${busy ? "is-busy" : ""}"
               data-district-id="${escapeHtml(d.id)}"
               data-action="toggle_power"
               ${busy ? "disabled" : ""}
               title="${d.powerOn ? "Turn district power off" : "Turn district power on"}"
             >
+              ${isOutage ? '<span class="fix-tag">Fix</span>' : ""}
               <span class="btn-emoji" aria-hidden="true">${d.powerOn ? "🔌" : "⚡"}</span>
               <span>${busy ? "Working…" : d.powerOn ? "Power Off" : "Power On"}</span>
             </button>
@@ -568,133 +773,413 @@ function renderDistricts() {
     .join("");
 }
 
-/** Render the interactive SVG city map. */
+/** Build illustrated buildings/trees SVG art for each district on the map. */
+function buildDistrictArtwork(districtId, powerOn, pollution, isDarkTheme) {
+  const litColor = "#fde047";
+  const dimWin = isDarkTheme ? "#1e293b" : "#475569";
+  const winFill = powerOn ? litColor : dimWin;
+  const winFilter = powerOn ? 'filter="url(#glow-window)"' : "";
+  const roof = powerOn ? (isDarkTheme ? "#334155" : "#64748b") : "#1e293b";
+  const wall = powerOn ? (isDarkTheme ? "#475569" : "#e2e8f0") : "#263244";
+  const wallAlt = powerOn ? (isDarkTheme ? "#3b4c63" : "#cbd5e1") : "#1c2536";
+
+  if (districtId === "residential") {
+    return `
+      <g transform="translate(18, 42)">
+        <!-- Ground lawn -->
+        <rect x="0" y="54" width="254" height="10" rx="4" fill="${powerOn ? "#86efac" : "#1e3a2f"}" opacity="0.55" />
+        <!-- House 1 -->
+        <rect x="14" y="30" width="38" height="28" rx="2" fill="${wall}" />
+        <polygon points="8,32 33,12 58,32" fill="${powerOn ? "#ef4444" : "#3b2323"}" />
+        <rect x="20" y="37" width="8" height="8" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="36" y="37" width="8" height="8" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="28" y="45" width="9" height="13" fill="#475569" />
+        <!-- House 2 -->
+        <rect x="74" y="24" width="46" height="34" rx="2" fill="${wallAlt}" />
+        <polygon points="68,26 97,4 126,26" fill="${powerOn ? "#0ea5e9" : "#1e3346"}" />
+        <rect x="82" y="31" width="9" height="9" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="103" y="31" width="9" height="9" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="92" y="45" width="10" height="13" fill="#334155" />
+        <!-- Apartment block -->
+        <rect x="142" y="10" width="48" height="48" rx="3" fill="${wall}" />
+        <rect x="150" y="18" width="8" height="7" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="166" y="18" width="8" height="7" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="150" y="30" width="8" height="7" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="166" y="30" width="8" height="7" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="150" y="42" width="8" height="7" rx="1" fill="${winFill}" ${winFilter} />
+        <!-- Cozy trees -->
+        <circle cx="212" cy="40" r="11" fill="${powerOn ? "#22c55e" : "#1f3d2b"}" />
+        <rect x="210" y="48" width="4" height="9" fill="#78350f" />
+        <circle cx="234" cy="43" r="8" fill="${powerOn ? "#16a34a" : "#193324"}" />
+        <rect x="232.5" y="49" width="3" height="8" fill="#78350f" />
+      </g>
+    `;
+  }
+
+  if (districtId === "commercial") {
+    return `
+      <g transform="translate(18, 40)">
+        <rect x="0" y="56" width="254" height="10" rx="4" fill="${powerOn ? "#94a3b8" : "#1e293b"}" opacity="0.45" />
+        <!-- Tower 1 -->
+        <rect x="14" y="20" width="36" height="40" rx="2" fill="${wallAlt}" />
+        <rect x="21" y="26" width="7" height="6" fill="${winFill}" ${winFilter} />
+        <rect x="35" y="26" width="7" height="6" fill="${winFill}" ${winFilter} />
+        <rect x="21" y="37" width="7" height="6" fill="${winFill}" ${winFilter} />
+        <rect x="35" y="37" width="7" height="6" fill="${winFill}" ${winFilter} />
+        <!-- Main Skyscraper -->
+        <rect x="64" y="0" width="46" height="60" rx="3" fill="${powerOn ? (isDarkTheme ? "#1d4ed8" : "#0284c7") : "#1e293b"}" />
+        <rect x="84" y="-8" width="6" height="8" fill="${roof}" />
+        <circle cx="87" cy="-9" r="2.2" fill="${powerOn ? "#ef4444" : "#475569"}" />
+        <rect x="72" y="8" width="8" height="7" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="94" y="8" width="8" height="7" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="72" y="20" width="8" height="7" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="94" y="20" width="8" height="7" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="72" y="32" width="8" height="7" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="94" y="32" width="8" height="7" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="72" y="44" width="8" height="7" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="94" y="44" width="8" height="7" rx="1" fill="${winFill}" ${winFilter} />
+        <!-- Glass plaza -->
+        <rect x="124" y="14" width="54" height="46" rx="2" fill="${wall}" />
+        <rect x="132" y="22" width="14" height="8" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="155" y="22" width="14" height="8" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="132" y="36" width="14" height="8" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="155" y="36" width="14" height="8" rx="1" fill="${winFill}" ${winFilter} />
+        <!-- Retail shop -->
+        <rect x="192" y="30" width="48" height="30" rx="2" fill="${wallAlt}" />
+        <rect x="192" y="30" width="48" height="7" rx="1" fill="${powerOn ? "#f59e0b" : "#3f321b"}" />
+        <rect x="200" y="42" width="14" height="12" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="220" y="42" width="12" height="12" rx="1" fill="${winFill}" ${winFilter} />
+      </g>
+    `;
+  }
+
+  if (districtId === "industrial") {
+    const smokeColor = pollution >= 70 ? "#64748b" : "#94a3b8";
+    const smokeHtml =
+      pollution >= 35
+        ? `
+          <g fill="${smokeColor}">
+            <circle class="smoke-puff" cx="55" cy="-4" r="6" opacity="0.65" />
+            <circle class="smoke-puff smoke-puff-2" cx="58" cy="-4" r="8" opacity="0.55" />
+            ${pollution >= 65 ? '<circle class="smoke-puff smoke-puff-3" cx="52" cy="-4" r="9" opacity="0.6" />' : ""}
+            <circle class="smoke-puff smoke-puff-2" cx="85" cy="0" r="5" opacity="0.55" />
+            ${pollution >= 65 ? '<circle class="smoke-puff" cx="88" cy="0" r="7" opacity="0.55" />' : ""}
+          </g>
+        `
+        : "";
+    return `
+      <g transform="translate(18, 42)">
+        <rect x="0" y="54" width="254" height="10" rx="4" fill="${powerOn ? "#94a3b8" : "#1e293b"}" opacity="0.45" />
+        ${smokeHtml}
+        <!-- Twin smokestacks -->
+        <rect x="46" y="0" width="18" height="38" rx="2" fill="${roof}" />
+        <rect x="46" y="4" width="18" height="5" fill="${powerOn ? "#ef4444" : "#3f2020"}" />
+        <rect x="76" y="6" width="16" height="32" rx="2" fill="${roof}" />
+        <rect x="76" y="10" width="16" height="5" fill="${powerOn ? "#ef4444" : "#3f2020"}" />
+        <!-- Factory sawtooth hall -->
+        <polygon points="18,58 18,30 48,18 48,30 82,18 82,30 120,18 120,58" fill="${wall}" />
+        <rect x="28" y="38" width="12" height="10" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="52" y="38" width="12" height="10" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="76" y="38" width="12" height="10" rx="1" fill="${winFill}" ${winFilter} />
+        <rect x="100" y="38" width="12" height="10" rx="1" fill="${winFill}" ${winFilter} />
+        <!-- Power substation / silos -->
+        <rect x="142" y="20" width="32" height="38" rx="10" fill="${wallAlt}" />
+        <rect x="182" y="28" width="28" height="30" rx="8" fill="${wall}" />
+        <path d="M 222 58 L 232 22 L 242 58 M 225 44 L 239 44 M 228 34 L 236 34" stroke="${powerOn ? "#f59e0b" : "#475569"}" stroke-width="2.5" fill="none" />
+      </g>
+    `;
+  }
+
+  // Green Zone
+  return `
+    <g transform="translate(18, 42)">
+      <rect x="0" y="54" width="254" height="10" rx="6" fill="${powerOn ? "#86efac" : "#1e3a2f"}" opacity="0.65" />
+      <!-- Scenic pond -->
+      <ellipse cx="132" cy="52" rx="40" ry="9" fill="${powerOn ? "#38bdf8" : "#1e3a4c"}" opacity="0.7" />
+      <!-- Park trees -->
+      <rect x="25" y="42" width="5" height="15" fill="#78350f" />
+      <circle cx="27.5" cy="30" r="16" fill="${powerOn ? "#16a34a" : "#193324"}" />
+      <rect x="64" y="44" width="4" height="13" fill="#78350f" />
+      <circle cx="66" cy="35" r="12" fill="${powerOn ? "#22c55e" : "#1f3d2b"}" />
+      <rect x="92" y="46" width="4" height="11" fill="#78350f" />
+      <polygon points="82,48 94,16 106,48" fill="${powerOn ? "#15803d" : "#162d1e"}" />
+      <rect x="180" y="44" width="4" height="13" fill="#78350f" />
+      <polygon points="168,46 182,12 196,46" fill="${powerOn ? "#16a34a" : "#193324"}" />
+      <rect x="218" y="42" width="5" height="15" fill="#78350f" />
+      <circle cx="220.5" cy="29" r="15" fill="${powerOn ? "#22c55e" : "#1f3d2b"}" />
+      <!-- Park lamp -->
+      <rect x="150" y="34" width="2.5" height="22" fill="#475569" />
+      <circle cx="151.2" cy="32" r="4" fill="${winFill}" ${winFilter} />
+    </g>
+  `;
+}
+
+/** Render the interactive illustrated SVG city map. */
 function renderMap() {
   if (!state.city) return;
+  const isDarkTheme = state.theme === "dark";
   const layer = el.mapDistrictsLayer;
+
   layer.innerHTML = state.city.districts
     .map((d) => {
-      const meta = DISTRICT_META[d.id] || { icon: "🏙️", mapPos: { x: 60, y: 42 } };
+      const meta = DISTRICT_META[d.id] || { icon: "🏙️", mapPos: { x: 46, y: 34 } };
       const { x, y } = meta.mapPos;
-      const w = 260;
-      const h = 160;
+      const w = 290;
+      const h = 180;
       const isOff = !d.powerOn;
       const hasEv = Boolean(d.activeEvent);
-      const stroke = hasEv ? (d.activeEvent.type === "POWER_OUTAGE" ? "#ef4444" : "#f59e0b") : isOff ? "#475569" : "#cbd5e1";
-      const bg = isOff ? "#1e293b" : "#ffffff";
-      const ink = isOff ? "#f8fafc" : "#0f172a";
-      const sub = isOff ? "#94a3b8" : "#64748b";
+      const isOutage = d.activeEvent?.type === "POWER_OUTAGE";
+
+      const stroke = hasEv ? (isOutage ? "#ef4444" : "#f59e0b") : isOff ? "#334155" : isDarkTheme ? "#2c3d5e" : "#cbd5e1";
+      const bg = isOff ? (isDarkTheme ? "#080c16" : "#1e293b") : isDarkTheme ? "#131c31" : "#ffffff";
+      const ink = isOff ? "#cbd5e1" : isDarkTheme ? "#f1f5f9" : "#0f172a";
+      const sub = isOff ? "#64748b" : "#94a3b8";
 
       const tCol = getLevel(d.traffic).color;
       const pCol = getLevel(d.power).color;
       const aCol = getLevel(d.pollution).color;
 
-      const eventTag = hasEv
-        ? `<g transform="translate(${x + w - 102}, ${y + 12})">
-             <rect width="90" height="20" rx="10" fill="${d.activeEvent.type === "POWER_OUTAGE" ? "#fee2e2" : "#fef3c7"}" />
-             <text x="45" y="13.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="${d.activeEvent.type === "POWER_OUTAGE" ? "#991b1b" : "#92400e"}">${d.activeEvent.type === "POWER_OUTAGE" ? "OUTAGE" : "TRAFFIC JAM"}</text>
+      const statusBadge = hasEv
+        ? `<g transform="translate(${x + w - 110}, ${y + 12})">
+             <circle class="map-beacon-ring" cx="9" cy="10" r="7" fill="${isOutage ? "#ef4444" : "#f59e0b"}" opacity="0.7" />
+             <rect width="98" height="20" rx="10" fill="${isOutage ? "#fee2e2" : "#fef3c7"}" />
+             <text x="49" y="13.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="${isOutage ? "#991b1b" : "#92400e"}">${isOutage ? "⚡ OUTAGE" : "🚦 TRAFFIC JAM"}</text>
            </g>`
-        : `<text x="${x + w - 14}" y="${y + 26}" text-anchor="end" font-size="10" font-weight="700" fill="${isOff ? "#94a3b8" : "#16a34a"}">${isOff ? "OFFLINE" : "ONLINE"}</text>`;
+        : `<text x="${x + w - 14}" y="${y + 26}" text-anchor="end" font-size="10" font-weight="700" fill="${isOff ? "#94a3b8" : "#16a34a"}">${isOff ? "OFFLINE" : "● ONLINE"}</text>`;
+
+      const barTrack = isOff ? "#1f2b3e" : isDarkTheme ? "#24324d" : "#e2e8f0";
 
       return `
         <g class="map-node" data-open-drawer="${escapeHtml(d.id)}" role="button" tabindex="0" aria-label="Open ${escapeHtml(d.name)} details">
-          <rect class="map-node-card" x="${x}" y="${y}" width="${w}" height="${h}" rx="14" fill="${bg}" stroke="${stroke}" stroke-width="${hasEv ? 2.5 : 1.5}" />
-          <text x="${x + 16}" y="${y + 30}" font-size="20">${meta.icon}</text>
-          <text x="${x + 46}" y="${y + 27}" font-size="14" font-weight="700" fill="${ink}">${escapeHtml(d.name)}</text>
-          <text x="${x + 46}" y="${y + 42}" font-size="10" fill="${sub}">${escapeHtml(meta.tagline)}</text>
-          ${eventTag}
+          <rect class="map-node-card" x="${x}" y="${y}" width="${w}" height="${h}" rx="14" fill="${bg}" stroke="${stroke}" stroke-width="${hasEv ? 2.5 : 1.5}" ${isOff ? 'stroke-dasharray="6 4"' : ""} />
+          <text x="${x + 16}" y="${y + 26}" font-size="14" font-weight="700" fill="${ink}">${meta.icon} ${escapeHtml(d.name)}</text>
+          <text x="${x + 16}" y="${y + 40}" font-size="9.5" fill="${sub}">${escapeHtml(meta.tagline)}</text>
+          ${statusBadge}
 
-          <!-- Mini telemetry bars -->
-          <text x="${x + 16}" y="${y + 72}" font-size="10.5" fill="${sub}">Traffic</text>
-          <text x="${x + w - 16}" y="${y + 72}" text-anchor="end" font-size="11" font-weight="700" fill="${ink}" font-family="JetBrains Mono, monospace">${d.traffic}</text>
-          <rect x="${x + 16}" y="${y + 78}" width="${w - 32}" height="7" rx="3.5" fill="${isOff ? "#334155" : "#e2e8f0"}" />
-          <rect x="${x + 16}" y="${y + 78}" width="${Math.max(4, ((w - 32) * d.traffic) / 100)}" height="7" rx="3.5" fill="${tCol}" />
+          <!-- Illustrated district skyline/nature -->
+          <g transform="translate(${x}, ${y})">
+            ${buildDistrictArtwork(d.id, d.powerOn, d.pollution, isDarkTheme)}
+          </g>
 
-          <text x="${x + 16}" y="${y + 104}" font-size="10.5" fill="${sub}">Power</text>
-          <text x="${x + w - 16}" y="${y + 104}" text-anchor="end" font-size="11" font-weight="700" fill="${ink}" font-family="JetBrains Mono, monospace">${d.power}</text>
-          <rect x="${x + 16}" y="${y + 110}" width="${w - 32}" height="7" rx="3.5" fill="${isOff ? "#334155" : "#e2e8f0"}" />
-          <rect x="${x + 16}" y="${y + 110}" width="${d.power > 0 ? Math.max(4, ((w - 32) * d.power) / 100) : 0}" height="7" rx="3.5" fill="${pCol}" />
+          <!-- Compact bottom telemetry strip -->
+          <g transform="translate(${x + 16}, ${y + 124})">
+            <text x="0" y="0" font-size="9.5" fill="${sub}">Traffic</text>
+            <text x="78" y="0" text-anchor="end" font-size="10" font-weight="700" fill="${ink}" font-family="JetBrains Mono, monospace">${d.traffic}</text>
+            <rect x="0" y="5" width="78" height="6" rx="3" fill="${barTrack}" />
+            <rect x="0" y="5" width="${Math.max(4, (78 * d.traffic) / 100)}" height="6" rx="3" fill="${tCol}" />
 
-          <text x="${x + 16}" y="${y + 136}" font-size="10.5" fill="${sub}">Pollution</text>
-          <text x="${x + w - 16}" y="${y + 136}" text-anchor="end" font-size="11" font-weight="700" fill="${ink}" font-family="JetBrains Mono, monospace">${d.pollution}</text>
-          <rect x="${x + 16}" y="${y + 142}" width="${w - 32}" height="7" rx="3.5" fill="${isOff ? "#334155" : "#e2e8f0"}" />
-          <rect x="${x + 16}" y="${y + 142}" width="${Math.max(4, ((w - 32) * d.pollution) / 100)}" height="7" rx="3.5" fill="${aCol}" />
+            <text x="90" y="0" font-size="9.5" fill="${sub}">Power</text>
+            <text x="168" y="0" text-anchor="end" font-size="10" font-weight="700" fill="${ink}" font-family="JetBrains Mono, monospace">${d.power}</text>
+            <rect x="90" y="5" width="78" height="6" rx="3" fill="${barTrack}" />
+            <rect x="90" y="5" width="${d.power > 0 ? Math.max(4, (78 * d.power) / 100) : 0}" height="6" rx="3" fill="${pCol}" />
+
+            <text x="180" y="0" font-size="9.5" fill="${sub}">Pollution</text>
+            <text x="258" y="0" text-anchor="end" font-size="10" font-weight="700" fill="${ink}" font-family="JetBrains Mono, monospace">${d.pollution}</text>
+            <rect x="180" y="5" width="78" height="6" rx="3" fill="${barTrack}" />
+            <rect x="180" y="5" width="${Math.max(4, (78 * d.pollution) / 100)}" height="6" rx="3" fill="${aCol}" />
+
+            <text x="129" y="34" text-anchor="middle" font-size="9.5" fill="${sub}">Click to inspect &amp; run actions</text>
+          </g>
         </g>
       `;
     })
     .join("");
+
+  // Update traffic flow caption
+  const avgTraffic = state.city.summary.avgTraffic;
+  if (avgTraffic >= 70) {
+    el.mapTrafficCaption.textContent = `Flow: Heavy congestion (${avgTraffic})`;
+  } else if (avgTraffic >= 40) {
+    el.mapTrafficCaption.textContent = `Flow: Moderate traffic (${avgTraffic})`;
+  } else {
+    el.mapTrafficCaption.textContent = `Flow: Smooth roads (${avgTraffic})`;
+  }
 }
 
-/** Render the SVG line chart from /api/city/history. */
+/** Initialize the tiny vehicle rectangles once inside #map-traffic-layer. */
+function initMapVehicles() {
+  el.mapTrafficLayer.innerHTML = mapVehicles
+    .map((v) => {
+      const w = v.axis === "x" ? (v.isBus ? 20 : 12) : v.isBus ? 9 : 7;
+      const h = v.axis === "x" ? (v.isBus ? 9 : 7) : v.isBus ? 20 : 12;
+      return `<rect id="veh-${v.id}" width="${w}" height="${h}" rx="2.5" fill="${v.color}" stroke="#ffffff" stroke-width="0.9" />`;
+    })
+    .join("");
+}
+
+/** Smoothly animate vehicles on the road network at speed driven by avgTraffic. */
+function tickMapVehicles(now) {
+  const dt = Math.min(0.1, (now - lastFrameTs) / 1000);
+  lastFrameTs = now;
+
+  if (state.view === "map" && state.city) {
+    const traffic = state.city.summary.avgTraffic;
+    // Higher traffic = slower speed (0.045–0.18 loops/sec)
+    const speed = Math.max(0.035, 0.19 - (traffic / 100) * 0.145);
+
+    mapVehicles.forEach((v) => {
+      const node = document.getElementById(`veh-${v.id}`);
+      if (!node) return;
+      const visible = traffic >= v.minTraffic;
+      node.style.display = visible ? "" : "none";
+      if (!visible) return;
+
+      v.pos = (v.pos + dt * speed * v.dir + 1) % 1;
+      if (v.axis === "x") {
+        const px = 190 + v.pos * (610 - 190) - (v.isBus ? 10 : 6);
+        node.setAttribute("x", px.toFixed(1));
+        node.setAttribute("y", v.y - (v.isBus ? 4.5 : 3.5));
+      } else {
+        const py = 128 + v.pos * (342 - 128) - (v.isBus ? 10 : 6);
+        node.setAttribute("x", v.x - (v.isBus ? 4.5 : 3.5));
+        node.setAttribute("y", py.toFixed(1));
+      }
+    });
+  }
+
+  requestAnimationFrame(tickMapVehicles);
+}
+
+/** Render the interactive SVG line chart (single metric or Compare All 4). */
 function renderChart() {
   const data = state.history;
   if (!data || data.length < 2) {
     el.trendChart.classList.add("hidden");
     el.chartEmpty.classList.remove("hidden");
+    el.chartTooltip.classList.add("hidden");
     return;
   }
 
   el.trendChart.classList.remove("hidden");
   el.chartEmpty.classList.add("hidden");
 
-  const keyMap = {
-    happiness: { field: "happiness", color: "#0284c7", fill: "rgba(2,132,199,0.12)", label: "Happiness" },
-    pollution: { field: "avgPollution", color: "#dc2626", fill: "rgba(220,38,38,0.12)", label: "Avg Pollution" },
-    traffic: { field: "avgTraffic", color: "#d97706", fill: "rgba(217,119,6,0.12)", label: "Avg Traffic" },
-  };
-  const cfg = keyMap[state.chartMetric];
+  const isCompare = state.chartMetric === "compare";
+  el.chartCompareLegend.classList.toggle("hidden", !isCompare);
+
+  const seriesList = isCompare
+    ? Object.values(CHART_SERIES)
+    : [CHART_SERIES[state.chartMetric] || CHART_SERIES.happiness];
 
   const W = 420;
-  const H = 185;
-  const pad = { top: 18, right: 16, bottom: 26, left: 32 };
+  const H = 195;
+  const pad = { top: 20, right: 16, bottom: 26, left: 32 };
   const plotW = W - pad.left - pad.right;
   const plotH = H - pad.top - pad.bottom;
 
-  const points = data.map((entry, idx) => {
-    const x = pad.left + (idx / (data.length - 1)) * plotW;
-    const val = Math.max(0, Math.min(100, entry[cfg.field] ?? 0));
-    const y = pad.top + plotH - (val / 100) * plotH;
-    return { x, y, val, ts: entry.timestamp };
-  });
-
-  const linePath = points.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(" ");
-  const areaPath = `${linePath} L ${points[points.length - 1].x.toFixed(1)} ${(pad.top + plotH).toFixed(1)} L ${points[0].x.toFixed(1)} ${(pad.top + plotH).toFixed(1)} Z`;
+  const xFor = (idx) => pad.left + (idx / (data.length - 1)) * plotW;
+  const yFor = (val) => pad.top + plotH - (Math.max(0, Math.min(100, val)) / 100) * plotH;
 
   const gridLines = [0, 25, 50, 75, 100]
     .map((tick) => {
-      const y = pad.top + plotH - (tick / 100) * plotH;
+      const y = yFor(tick);
       return `
-        <line x1="${pad.left}" y1="${y}" x2="${W - pad.right}" y2="${y}" stroke="#e2e8f0" stroke-dasharray="${tick === 0 ? "" : "3 3"}" />
-        <text x="${pad.left - 6}" y="${y + 3.5}" text-anchor="end" font-size="9.5" fill="#64748b" font-family="JetBrains Mono, monospace">${tick}</text>
+        <line x1="${pad.left}" y1="${y}" x2="${W - pad.right}" y2="${y}" stroke="var(--chart-grid)" stroke-dasharray="${tick === 0 ? "" : "3 3"}" />
+        <text x="${pad.left - 6}" y="${y + 3.5}" text-anchor="end" font-size="9.5" fill="var(--chart-text)" font-family="JetBrains Mono, monospace">${tick}</text>
       `;
     })
     .join("");
 
-  const last = points[points.length - 1];
-  const firstLabel = formatTime(points[0].ts);
-  const lastLabel = formatTime(last.ts);
+  const pathsSvg = seriesList
+    .map((cfg) => {
+      const pts = data.map((entry, idx) => ({
+        x: xFor(idx),
+        y: yFor(entry[cfg.field] ?? 0),
+        val: entry[cfg.field] ?? 0,
+      }));
+      const linePath = pts.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(" ");
+      const last = pts[pts.length - 1];
+      const areaSvg = !isCompare
+        ? `<path d="${linePath} L ${last.x.toFixed(1)} ${(pad.top + plotH).toFixed(1)} L ${pts[0].x.toFixed(1)} ${(pad.top + plotH).toFixed(1)} Z" fill="${cfg.fill}" />`
+        : "";
+      return `
+        ${areaSvg}
+        <path d="${linePath}" fill="none" stroke="${cfg.color}" stroke-width="${isCompare ? 2 : 2.5}" stroke-linejoin="round" stroke-linecap="round" />
+        <circle cx="${last.x}" cy="${last.y}" r="${isCompare ? 3.2 : 4.2}" fill="${cfg.color}" stroke="var(--surface)" stroke-width="1.8" />
+      `;
+    })
+    .join("");
+
+  const titleLabel = !isCompare
+    ? `<text x="${W - pad.right}" y="12" text-anchor="end" font-size="10" font-weight="700" fill="${seriesList[0].color}">${seriesList[0].label}: ${data[data.length - 1][seriesList[0].field] ?? 0}</text>`
+    : `<text x="${W - pad.right}" y="12" text-anchor="end" font-size="10" font-weight="600" fill="var(--chart-text)">All 4 metrics (${data.length} pts)</text>`;
+
+  // Hover crosshair + dots
+  let hoverSvg = "";
+  if (state.chartHoverIndex !== null && data[state.chartHoverIndex]) {
+    const idx = state.chartHoverIndex;
+    const entry = data[idx];
+    const hx = xFor(idx);
+    hoverSvg = `
+      <line x1="${hx}" y1="${pad.top}" x2="${hx}" y2="${pad.top + plotH}" stroke="var(--ink-muted)" stroke-width="1" stroke-dasharray="3 3" opacity="0.7" />
+      ${seriesList
+        .map((cfg) => {
+          const hy = yFor(entry[cfg.field] ?? 0);
+          return `<circle cx="${hx}" cy="${hy}" r="4.5" fill="${cfg.color}" stroke="var(--surface)" stroke-width="2" />`;
+        })
+        .join("")}
+    `;
+
+    // Position and populate tooltip
+    const tooltipHtml = `
+      <div class="chart-tooltip-time">${formatTime(entry.timestamp)}</div>
+      ${seriesList
+        .map(
+          (cfg) => `
+          <div class="chart-tooltip-row">
+            <span class="chart-tooltip-label"><i class="chart-tooltip-dot" style="background:${cfg.color}"></i>${cfg.label}</span>
+            <strong class="mono">${entry[cfg.field] ?? 0}</strong>
+          </div>
+        `
+        )
+        .join("")}
+    `;
+    el.chartTooltip.innerHTML = tooltipHtml;
+    el.chartTooltip.classList.remove("hidden");
+    const pct = (hx / W) * 100;
+    if (pct > 62) {
+      el.chartTooltip.style.left = "auto";
+      el.chartTooltip.style.right = `${100 - pct + 3}%`;
+    } else {
+      el.chartTooltip.style.right = "auto";
+      el.chartTooltip.style.left = `${pct + 3}%`;
+    }
+  } else {
+    el.chartTooltip.classList.add("hidden");
+  }
+
+  const firstLabel = formatTime(data[0].timestamp);
+  const lastLabel = formatTime(data[data.length - 1].timestamp);
 
   el.trendChart.innerHTML = `
     ${gridLines}
-    <path d="${areaPath}" fill="${cfg.fill}" />
-    <path d="${linePath}" fill="none" stroke="${cfg.color}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" />
-    <circle cx="${last.x}" cy="${last.y}" r="4.5" fill="${cfg.color}" stroke="#ffffff" stroke-width="2" />
-    <text x="${pad.left}" y="${H - 7}" font-size="9.5" fill="#64748b" font-family="JetBrains Mono, monospace">${firstLabel}</text>
-    <text x="${W - pad.right}" y="${H - 7}" text-anchor="end" font-size="9.5" fill="#64748b" font-family="JetBrains Mono, monospace">${lastLabel}</text>
-    <text x="${W - pad.right}" y="12" text-anchor="end" font-size="10" font-weight="700" fill="${cfg.color}">${cfg.label}: ${last.val}</text>
+    ${pathsSvg}
+    ${hoverSvg}
+    <text x="${pad.left}" y="${H - 7}" font-size="9.5" fill="var(--chart-text)" font-family="JetBrains Mono, monospace">${firstLabel}</text>
+    <text x="${W - pad.right}" y="${H - 7}" text-anchor="end" font-size="9.5" fill="var(--chart-text)" font-family="JetBrains Mono, monospace">${lastLabel}</text>
+    ${titleLabel}
   `;
 }
 
-/** Render the event log (newest first, styled by type). */
+/** Render the event log (newest first, styled and filterable by type). */
 function renderEventLog() {
-  el.logCount.textContent = state.events.length;
+  const filtered =
+    state.logFilter === "ALL"
+      ? state.events
+      : state.events.filter((ev) => ev.type === state.logFilter);
 
-  if (state.events.length === 0) {
-    el.eventLogList.innerHTML = `<li class="log-empty">No events recorded yet. Actions and city incidents will appear here.</li>`;
+  el.logCount.textContent =
+    state.logFilter === "ALL" ? state.events.length : `${filtered.length}/${state.events.length}`;
+
+  if (filtered.length === 0) {
+    el.eventLogList.innerHTML = `<li class="log-empty">${
+      state.events.length === 0
+        ? "No events recorded yet. Actions and city incidents will appear here."
+        : `No ${state.logFilter} entries yet.`
+    }</li>`;
     return;
   }
 
-  el.eventLogList.innerHTML = state.events
+  el.eventLogList.innerHTML = filtered
     .map(
       (ev) => `
       <li class="log-item log-item-${escapeHtml(ev.type)}">
@@ -721,7 +1206,10 @@ function renderDrawer() {
   if (!d) return;
 
   const meta = DISTRICT_META[d.id] || { icon: "🏙️", tagline: "", description: "" };
+  const prev = state.prevDistricts[d.id] || {};
   const busy = Boolean(state.pendingActions[d.id]);
+  const isJam = d.activeEvent?.type === "TRAFFIC_JAM";
+  const isOutage = d.activeEvent?.type === "POWER_OUTAGE";
 
   el.districtDrawer.classList.remove("hidden");
   el.drawerBackdrop.classList.remove("hidden");
@@ -730,8 +1218,8 @@ function renderDrawer() {
 
   const eventBlock = d.activeEvent
     ? `
-      <div class="district-event-badge ${d.activeEvent.type === "POWER_OUTAGE" ? "is-outage" : ""}">
-        <span>${d.activeEvent.type === "POWER_OUTAGE" ? "⚡" : "🚦"} ${escapeHtml(formatEventType(d.activeEvent.type))}</span>
+      <div class="district-event-badge ${isOutage ? "is-outage" : ""}">
+        <span>${isOutage ? "⚡" : "🚦"} ${escapeHtml(formatEventType(d.activeEvent.type))}</span>
         <span class="mono" data-started-at="${d.activeEvent.startedAt}">Active ${formatDuration(d.activeEvent.startedAt)}</span>
       </div>
     `
@@ -748,25 +1236,25 @@ function renderDrawer() {
     <div>
       <h3 class="drawer-section-title">Live Telemetry</h3>
       <div class="drawer-stat-box">
-        ${renderMetricRow("Traffic", d.traffic)}
-        ${renderMetricRow("Power", d.power)}
-        ${renderMetricRow("Pollution", d.pollution)}
+        ${renderMetricRow("Traffic", d.traffic, prev.traffic, false)}
+        ${renderMetricRow("Power", d.power, prev.power, true)}
+        ${renderMetricRow("Pollution", d.pollution, prev.pollution, false)}
       </div>
     </div>
 
     <div>
       <h3 class="drawer-section-title">District Controls</h3>
       <div class="drawer-actions">
-        <button type="button" class="btn" data-district-id="${escapeHtml(d.id)}" data-action="add_bus" ${busy ? "disabled" : ""}>
-          <span>🚌 Add Bus Route</span>
+        <button type="button" class="btn ${isJam ? "btn-recommended" : ""}" data-district-id="${escapeHtml(d.id)}" data-action="add_bus" ${busy ? "disabled" : ""}>
+          <span>🚌 Add Bus Route ${isJam ? "(Fixes Jam)" : ""}</span>
           <span class="mono">Traffic −20</span>
         </button>
         <button type="button" class="btn" data-district-id="${escapeHtml(d.id)}" data-action="plant_trees" ${busy ? "disabled" : ""}>
           <span>🌱 Plant Trees</span>
           <span class="mono">${d.powerOn ? "Pollution −15" : "Needs power"}</span>
         </button>
-        <button type="button" class="btn" data-district-id="${escapeHtml(d.id)}" data-action="toggle_power" ${busy ? "disabled" : ""}>
-          <span>${d.powerOn ? "🔌 Turn Power Off" : "⚡ Turn Power On"}</span>
+        <button type="button" class="btn ${isOutage ? "btn-recommended-outage" : ""}" data-district-id="${escapeHtml(d.id)}" data-action="toggle_power" ${busy ? "disabled" : ""}>
+          <span>${d.powerOn ? "🔌 Turn Power Off" : "⚡ Turn Power On"} ${isOutage ? "(Fixes Outage)" : ""}</span>
           <span class="mono">${d.powerOn ? "Shutdown" : "Restore"}</span>
         </button>
       </div>
@@ -785,27 +1273,37 @@ function updateLiveTimers() {
   });
 }
 
+function closeDrawer() {
+  state.selectedDistrictId = null;
+  renderDrawer();
+}
+
+function openResetModal() {
+  el.resetModalBackdrop.classList.remove("hidden");
+}
+
+function closeResetModal() {
+  el.resetModalBackdrop.classList.add("hidden");
+}
+
 // ============================================================================
 // Event Listeners
 // ============================================================================
 
 // Delegate clicks inside main dashboard & drawer
 document.addEventListener("click", (e) => {
-  // Action buttons on district cards or drawer
   const actionBtn = e.target.closest("[data-action][data-district-id]");
   if (actionBtn) {
     performAction(actionBtn.dataset.districtId, actionBtn.dataset.action);
     return;
   }
 
-  // Quick fix button inside alert strip
   const quickBtn = e.target.closest("[data-quick-action][data-quick-district]");
   if (quickBtn) {
     performAction(quickBtn.dataset.quickDistrict, quickBtn.dataset.quickAction);
     return;
   }
 
-  // Open district detail drawer
   const openTrigger = e.target.closest("[data-open-drawer]");
   if (openTrigger) {
     state.selectedDistrictId = openTrigger.dataset.openDrawer;
@@ -813,7 +1311,6 @@ document.addEventListener("click", (e) => {
     return;
   }
 
-  // Filter chips
   const filterChip = e.target.closest("[data-filter]");
   if (filterChip) {
     state.filter = filterChip.dataset.filter;
@@ -824,7 +1321,16 @@ document.addEventListener("click", (e) => {
     return;
   }
 
-  // Chart metric tabs
+  const logChip = e.target.closest("[data-log-filter]");
+  if (logChip) {
+    state.logFilter = logChip.dataset.logFilter;
+    document.querySelectorAll("[data-log-filter]").forEach((c) => {
+      c.classList.toggle("active", c.dataset.logFilter === state.logFilter);
+    });
+    renderEventLog();
+    return;
+  }
+
   const chartTab = e.target.closest("[data-metric]");
   if (chartTab) {
     state.chartMetric = chartTab.dataset.metric;
@@ -834,6 +1340,46 @@ document.addEventListener("click", (e) => {
     renderChart();
     return;
   }
+});
+
+// Keyboard activation on SVG map nodes
+el.mapDistrictsLayer.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    const node = e.target.closest("[data-open-drawer]");
+    if (node) {
+      e.preventDefault();
+      state.selectedDistrictId = node.dataset.openDrawer;
+      renderDrawer();
+    }
+  }
+});
+
+// Interactive hover tooltip on SVG trend chart
+el.trendChart.addEventListener("mousemove", (e) => {
+  const data = state.history;
+  if (!data || data.length < 2) return;
+  const rect = el.trendChart.getBoundingClientRect();
+  const relX = ((e.clientX - rect.left) / rect.width) * 420;
+  const padLeft = 32;
+  const plotW = 420 - padLeft - 16;
+  const ratio = Math.max(0, Math.min(1, (relX - padLeft) / plotW));
+  const idx = Math.round(ratio * (data.length - 1));
+  if (idx !== state.chartHoverIndex) {
+    state.chartHoverIndex = idx;
+    renderChart();
+  }
+});
+
+el.trendChart.addEventListener("mouseleave", () => {
+  state.chartHoverIndex = null;
+  renderChart();
+});
+
+// History limit selector
+el.historyLimitSelect.addEventListener("change", (e) => {
+  state.historyLimit = Number(e.target.value) || 50;
+  state.chartHoverIndex = null;
+  pollServer();
 });
 
 // Sort select
@@ -860,16 +1406,32 @@ el.viewMapBtn.addEventListener("click", () => {
   renderMap();
 });
 
-// Close drawer
-function closeDrawer() {
-  state.selectedDistrictId = null;
-  renderDrawer();
-}
+// Header controls
+el.themeToggleBtn.addEventListener("click", () => {
+  applyTheme(state.theme === "dark" ? "light" : "dark");
+});
 
+el.soundToggleBtn.addEventListener("click", () => {
+  state.soundEnabled = !state.soundEnabled;
+  applySoundUI();
+  if (state.soundEnabled) playAlertChime(false);
+});
+
+el.resetCityBtn.addEventListener("click", openResetModal);
+el.resetCancelBtn.addEventListener("click", closeResetModal);
+el.resetConfirmBtn.addEventListener("click", resetCitySimulation);
+el.resetModalBackdrop.addEventListener("click", (e) => {
+  if (e.target === el.resetModalBackdrop) closeResetModal();
+});
+
+// Close drawer
 el.drawerCloseBtn.addEventListener("click", closeDrawer);
 el.drawerBackdrop.addEventListener("click", closeDrawer);
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && state.selectedDistrictId) closeDrawer();
+  if (e.key === "Escape") {
+    if (!el.resetModalBackdrop.classList.contains("hidden")) closeResetModal();
+    else if (state.selectedDistrictId) closeDrawer();
+  }
 });
 
 // Retry button on Connection Lost banner
@@ -880,6 +1442,10 @@ el.retryBtn.addEventListener("click", () => {
 // ============================================================================
 // Startup
 // ============================================================================
+applyTheme(state.theme);
+applySoundUI();
+initMapVehicles();
 pollServer();
 state.pollTimer = setInterval(pollServer, POLL_INTERVAL_MS);
 setInterval(updateLiveTimers, 1000);
+requestAnimationFrame(tickMapVehicles);
